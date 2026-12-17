@@ -29,6 +29,7 @@ class Protections:
     pie_kind: str
     nx: str
     canary: bool
+    fortify: bool = False
 
 
 @dataclass(frozen=True)
@@ -71,11 +72,32 @@ def analyze_elf(image: ELFImage) -> Analysis:
     else:
         nx = "yes"
 
-    canary = any(symbol.name == "__stack_chk_fail" for symbol in image.symbols)
+    canary_symbols = {
+        "__stack_chk_fail",
+        "__stack_chk_fail_local",
+        "__stack_chk_guard",
+    }
+    canary = any(symbol.name in canary_symbols for symbol in image.symbols)
+    fortify = any(
+        symbol.name.endswith("_chk") and not symbol.name.startswith("__stack_chk")
+        for symbol in image.symbols
+    )
 
+    load_ranges: list[tuple[int, int, int]] = []
     for segment in image.segments:
         if segment.type != PT_LOAD:
             continue
+        if segment.memsz > 0:
+            load_ranges.append((segment.vaddr, segment.vaddr + segment.memsz, segment.offset))
+        if (
+            segment.align > 1
+            and segment.align & (segment.align - 1) == 0
+            and (segment.vaddr % segment.align) != (segment.offset % segment.align)
+        ):
+            warnings.append(
+                f"PT_LOAD at offset 0x{segment.offset:x} has a vaddr/offset "
+                f"congruence mismatch for align 0x{segment.align:x}"
+            )
         if (segment.flags & PF_W) and (segment.flags & PF_X):
             warnings.append(
                 "writable and executable PT_LOAD segment at offset "
@@ -117,6 +139,20 @@ def analyze_elf(image: ELFImage) -> Analysis:
                 f"entry point 0x{header.entry:x} is outside executable PT_LOAD segments"
             )
 
+    ordered_ranges = sorted(load_ranges)
+    for index in range(1, len(ordered_ranges)):
+        prev_start, prev_end, prev_offset = ordered_ranges[index - 1]
+        start, _end, current_offset = ordered_ranges[index]
+        if start < prev_end:
+            warnings.append(
+                f"PT_LOAD segments at offset 0x{prev_offset:x} and 0x{current_offset:x} "
+                "overlap in memory"
+            )
+
+    if image.dynamic.rpath:
+        warnings.append(
+            f"dynamic RPATH is set: {image.dynamic.rpath} (DT_RPATH is deprecated; prefer RUNPATH)"
+        )
     if image.dynamic.textrel:
         warnings.append("dynamic section requests text relocations (TEXTREL)")
     if header.type == ET_DYN and pie_kind == "shared":
@@ -132,6 +168,7 @@ def analyze_elf(image: ELFImage) -> Analysis:
             pie_kind=pie_kind,
             nx=nx,
             canary=canary,
+            fortify=fortify,
         ),
         warnings=tuple(warnings),
     )

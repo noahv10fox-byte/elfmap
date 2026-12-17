@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import struct
 
 import pytest
@@ -232,9 +233,162 @@ def test_invalid_shstrndx_and_extended_numbering() -> None:
     assert "section name string table index 99 is out of range" in warnings
     assert "section name string table index is invalid" in warnings
 
-    sectionless = _patch_header_field(build_elf(sectionless=True), 40, "Q", 64)
-    analysis = analyze_elf(parse_elf(sectionless))
-    assert any("extended section numbering" in warning for warning in analysis.warnings)
+
+def test_extended_section_and_program_numbering() -> None:
+    data = build_elf()
+    # e_shnum=0, e_shstrndx=SHN_XINDEX(0xffff), e_phnum=PN_XNUM(0xffff).
+    extended = _patch_header_field(data, 60, "H", 0)
+    extended = _patch_header_field(extended, 62, "H", 0xFFFF)
+    extended = _patch_header_field(extended, 56, "H", 0xFFFF)
+    # Section 0 carries the real counts: sh_size=10, sh_link=9, sh_info=phnum.
+    original_phnum = struct.unpack_from("<H", data, 56)[0]
+    extended = _patch_section_field(extended, 0, 32, "Q", 10)
+    extended = _patch_section_field(extended, 0, 40, "I", 9)
+    extended = _patch_section_field(extended, 0, 44, "I", original_phnum)
+    image = parse_elf(extended)
+    assert image.header.shnum == 10
+    assert image.header.shstrndx == 9
+    assert image.header.phnum == original_phnum
+    assert [section.name for section in image.sections] == [
+        "",
+        ".text",
+        ".dynstr",
+        ".dynsym",
+        ".strtab",
+        ".symtab",
+        ".dynamic",
+        ".interp",
+        ".bss",
+        ".shstrtab",
+    ]
+    assert len(image.segments) == original_phnum
+    assert analyze_elf(image).warnings == ()
+
+
+def test_extended_numbering_invalid_tables() -> None:
+    data = build_elf()
+    bad_shnum = _patch_header_field(data, 60, "H", 0)
+    bad_shnum = _patch_section_field(bad_shnum, 0, 32, "Q", 0xFFFF)
+    with pytest.raises(ELFError, match="section header table extends"):
+        parse_elf(bad_shnum)
+    bad_shstr = _patch_header_field(data, 62, "H", 0xFFFF)
+    bad_shstr = _patch_section_field(bad_shstr, 0, 40, "I", 0xFFFF)
+    image = parse_elf(bad_shstr)
+    assert any("out of range" in warning for warning in image.parse_warnings)
+
+
+def test_fortify_rpath_overlap_and_congruence() -> None:
+    from dataclasses import replace
+
+    fortified = build_elf(imports=("puts", "__memcpy_chk", "__printf_chk"))
+    analysis = analyze_elf(parse_elf(fortified))
+    assert analysis.protections.canary is False
+    assert analysis.protections.fortify is True
+    default = analyze_elf(parse_elf(build_elf()))
+    assert default.protections.fortify is False
+
+    image = parse_elf(build_elf())
+    with_rpath = replace(
+        image,
+        dynamic=replace(image.dynamic, rpath="/opt/old/lib"),
+        symbols=image.symbols + image.symbols,
+    )
+    analysis_rpath = analyze_elf(with_rpath)
+    assert any(
+        "dynamic RPATH is set: /opt/old/lib" in warning for warning in analysis_rpath.warnings
+    )
+
+    loads = [segment for segment in image.segments if segment.type == 1]
+    assert loads
+    shifted_offset = replace(loads[0], offset=loads[0].offset + 1)
+    segments = tuple(
+        shifted_offset if segment is loads[0] else segment for segment in image.segments
+    )
+    assert any(
+        "congruence mismatch" in warning
+        for warning in analyze_elf(replace(image, segments=segments)).warnings
+    )
+    overlapping = replace(loads[0], vaddr=loads[0].vaddr + 0x10)
+    segments = image.segments + (overlapping,)
+    assert any(
+        "overlap in memory" in warning
+        for warning in analyze_elf(replace(image, segments=segments)).warnings
+    )
+
+
+def test_cli_directory_stdin_strict_and_errors(
+    tmp_path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import json
+    import sys
+
+    binary_dir = tmp_path / "elfs"
+    nested = binary_dir / "nested"
+    nested.mkdir(parents=True)
+    (binary_dir / "good.elf").write_bytes(build_elf())
+    (nested / "warn.elf").write_bytes(build_elf(rwx_segment=True))
+    (binary_dir / "notes.txt").write_text("ignore", encoding="utf-8")
+
+    assert main([str(binary_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "== " in out and "good.elf" in out and "warn.elf" in out
+    assert "notes.txt" not in out
+    assert "total files: 2, total warnings:" in out
+
+    assert main([str(binary_dir), "--strict"]) == 1
+    capsys.readouterr()
+    assert main([str(binary_dir / "nested"), "--strict"]) == 1
+    capsys.readouterr()
+
+    assert main([str(binary_dir), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["file_count"] == 2
+    assert data["warning_count"] >= 1
+    assert len(data["files"]) == 2
+
+    bad = tmp_path / "bad.bin"
+    bad.write_bytes(b"not an elf")
+    assert main([str(binary_dir / "good.elf"), str(bad)]) == 1
+    captured = capsys.readouterr()
+    assert "good.elf" in captured.out
+    assert "bad.bin" in captured.err
+    assert main([str(binary_dir)]) == 0
+    capsys.readouterr()
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert main([str(empty)]) == 1
+    assert "contains no ELF files" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        type("FakeStdin", (), {"buffer": io.BytesIO(build_elf())})(),
+    )
+    assert main(["-", "--json"]) == 0
+    stdin_data = json.loads(capsys.readouterr().out)
+    assert stdin_data["header"]["class"] == "ELF64"
+
+
+def test_fuzz_mutated_elf_never_crashes() -> None:
+    import random
+
+    good = bytearray(build_elf())
+    rng = random.Random(31337)
+    for _ in range(250):
+        mutated = bytearray(good)
+        for _ in range(rng.randint(1, 5)):
+            mutated[rng.randrange(len(mutated))] = rng.randrange(256)
+        try:
+            image = parse_elf(bytes(mutated))
+            analyze_elf(image)
+        except ELFError:
+            continue
+        assert image.header.bits in (32, 64)
+    for size in range(0, 80):
+        with contextlib.suppress(ELFError):
+            parse_elf(bytes(good[:size]))
 
 
 def test_parser_errors() -> None:
@@ -289,6 +443,7 @@ def test_cli_human_json_and_errors(tmp_path, capsys: pytest.CaptureFixture[str])
     assert "ELF header" in out
     assert "Sections (10)" in out
     assert "canary: yes" in out
+    assert "fortify: no" in out
 
     assert main([str(path), "--json"]) == 0
     import json
@@ -309,4 +464,4 @@ def test_cli_human_json_and_errors(tmp_path, capsys: pytest.CaptureFixture[str])
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == "elfmap 0.1.0"
+    assert capsys.readouterr().out.strip() == "elfmap 0.2.0"

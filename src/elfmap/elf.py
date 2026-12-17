@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 ELF_MAGIC = b"\x7fELF"
 ELFCLASS32 = 1
@@ -601,16 +601,42 @@ def _parse_dynamic(
     )
 
 
+def _resolve_extended_counts(data: bytes, header: ElfHeader) -> tuple[int, int, int]:
+    """Resolve PN_XNUM, SHN_XINDEX and extended section counts from section 0."""
+
+    phnum, shnum, shstrndx = header.phnum, header.shnum, header.shstrndx
+    needs_section_zero = phnum == 0xFFFF or shstrndx == 0xFFFF or (shnum == 0 and header.shoff != 0)
+    if not needs_section_zero:
+        return phnum, shnum, shstrndx
+    expected_size = 40 if header.elf_class == ELFCLASS32 else 64
+    if header.shentsize < expected_size:
+        raise ELFError(
+            f"section header entry size {header.shentsize} is smaller than {expected_size}"
+        )
+    if header.shoff == 0 or header.shoff + header.shentsize > len(data):
+        raise ELFError("section header table extends beyond end of file")
+    fmt = "IIIIIIIIII" if header.elf_class == ELFCLASS32 else "IIQQQQIIQQ"
+    fields = _unpack(data, fmt, header.shoff, header.endian, "section header")
+    if shnum == 0:
+        shnum = fields[5]
+    if shstrndx == 0xFFFF:
+        shstrndx = fields[6]
+    if phnum == 0xFFFF:
+        phnum = fields[7]
+    return phnum, shnum, shstrndx
+
+
 def parse_elf(data: bytes) -> ELFImage:
     """Parse ELF data and return a structured image."""
 
     header = _parse_header(data)
+    phnum, shnum, shstrndx = _resolve_extended_counts(data, header)
+    if (phnum, shnum, shstrndx) != (header.phnum, header.shnum, header.shstrndx):
+        header = replace(header, phnum=phnum, shnum=shnum, shstrndx=shstrndx)
     segments = _parse_segments(data, header)
     raw_sections = _raw_sections(data, header)
     sections, section_warnings = _parse_sections(data, header, raw_sections)
     parse_warnings: list[str] = list(section_warnings)
-    if header.shnum == 0 and header.shoff != 0:
-        parse_warnings.append("section count is zero; extended section numbering is not supported")
     symbols = _parse_symbols(data, header, sections, parse_warnings)
     dynamic = _parse_dynamic(data, header, segments, sections, parse_warnings)
     imports = tuple(

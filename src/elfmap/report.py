@@ -174,6 +174,7 @@ def report_to_dict(image: ELFImage, analysis: Analysis) -> dict[str, Any]:
             "pie_kind": protections.pie_kind,
             "nx": protections.nx,
             "canary": protections.canary,
+            "fortify": protections.fortify,
         },
         "warnings": list(analysis.warnings),
     }
@@ -204,6 +205,7 @@ def render_text(path: str, report: dict[str, Any]) -> str:
         f"  pie: {'yes' if protections['pie'] else 'no'} ({protections['pie_kind']})",
         f"  nx: {protections['nx']}",
         f"  canary: {'yes' if protections['canary'] else 'no'}",
+        f"  fortify: {'yes' if protections['fortify'] else 'no'}",
         "",
         f"Segments ({len(report['segments'])})",
     ]

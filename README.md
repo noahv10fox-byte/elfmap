@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.1.0_
+_Version: 0.2.0_
 
 `elfmap` reads an ELF binary and prints a static map: header, program segments,
 sections, symbols, dynamic imports, needed libraries, RELRO/PIE/NX/canary
@@ -53,6 +53,7 @@ Protections
   pie: yes (pie)
   nx: yes
   canary: yes
+  fortify: yes
 
 Segments (13)
   [ 0] PHDR          flags=R   offset=0x00000040 vaddr=0x00000040 filesz=0x2d8 memsz=0x2d8 align=0x8
@@ -90,6 +91,25 @@ elfmap ./binary --json
 The JSON document includes `file_size`, `header`, `segments`, `sections`,
 `symbols`, `dynamic_imports`, `dynamic`, `protections` and `warnings`.
 
+Batch and CI use:
+
+```sh
+elfmap build/*.so                      # multiple files: "== path" sections + totals
+elfmap ./bin-dir                       # recursive scan, only files starting with \x7fELF
+cat ./binary | elfmap - --json         # single-file JSON shape from stdin
+elfmap ./binary --strict               # exit 1 when analysis warnings exist
+elfmap ./bin-dir --json                # {"file_count": N, "warning_count": M, "files": [...]}
+```
+
+- An explicit file argument is always parsed, whatever its contents. A
+  directory scans recursively for regular files whose first four bytes are
+  `\x7fELF`; symlinks and non-ELF files are skipped.
+- One input gives the 0.1 report shape. Multiple inputs or a directory give
+  `file_count`, `warning_count` and `files`.
+- Per-file errors are printed to stderr and remaining inputs are still
+  processed. Exit code is 1 on any read or parse error, or with `--strict`
+  when any processed ELF has warnings; else 0.
+
 ## What it checks
 
 - **ELF header**: class (32/64), endianness, type, machine, entry point, table
@@ -105,32 +125,50 @@ The JSON document includes `file_size`, `header`, `segments`, `sections`,
 - **PIE**: `ET_DYN` is reported as PIE; shared objects without `PT_INTERP` or
   `DF_1_PIE` are marked as `shared`.
 - **NX**: based on the `PT_GNU_STACK` flags; missing segment gives `unknown`.
-- **Canary**: presence of the `__stack_chk_fail` symbol.
+- **Canary**: presence of `__stack_chk_fail`, `__stack_chk_fail_local` or
+  `__stack_chk_guard` in the symbol tables.
+- **Fortify**: any symbol that ends in `_chk` other than the stack-check
+  symbols (for example `__memcpy_chk`, `__printf_chk`).
+- **Extended numbering**: `e_phnum == PN_XNUM`, `e_shnum == 0` with a section
+  table, and `e_shstrndx == SHN_XINDEX` are resolved from section 0, as the
+  ELF specification defines.
 - **Warnings**: writable+executable segments or sections, executable stack,
   missing GNU_STACK, filesz larger than memsz, segments/sections beyond EOF,
-  entry point outside executable load segments, `TEXTREL`, invalid section
-  name table index, invalid symbol/string table links, shared-object ET_DYN
-  without a PIE marker.
+  entry point outside executable load segments, `TEXTREL`, `DT_RPATH` set,
+  PT_LOAD vaddr/offset congruence mismatch for power-of-two alignment,
+  PT_LOAD segments that overlap in memory, invalid section name table index,
+  invalid symbol/string table links, shared-object ET_DYN without a PIE
+  marker.
 
 ## Limits
 
 - `elfmap` is a static, read-only parser. It does not disassemble code, run
   the binary, resolve relocations, or inspect runtime memory.
-- Extended numbering (`PN_XNUM` and `SHN_XINDEX`) is not supported. ELF files
-  that use it may be rejected or reported with a warning.
-- Symbol-based results (`canary`, imports, symbol lists) need section headers
-  and string/symbol tables. A binary with section headers removed still gets
-  header, segment and limited dynamic information, but its imports, canary
-  and symbols are reported as missing rather than guessed.
-- Canary detection is a symbol heuristic. Stripped binaries with no
-  `__stack_chk_fail` symbol produce `canary: no`, which is not proof that
-  stack protection was absent at build time.
+- Extended numbering is resolved for `PN_XNUM`, `e_shnum == 0` and
+  `SHN_XINDEX` for the section-name table. Per-symbol `st_shndx == SHN_XINDEX`
+  indexes into `SHT_SYMTAB_SHNDX` are not resolved; such symbols are reported
+  under `section-0xffff` and their section name is wrong. `SHT_SYMTAB_SHNDX`
+  sections are otherwise ignored.
+- Symbol-based results (`canary`, `fortify`, imports, symbol lists) need
+  section headers and string/symbol tables. A binary with section headers
+  removed still gets header, segment and limited dynamic information, but its
+  imports, canary, fortify and symbols are reported as missing rather than
+  guessed.
+- Canary and fortify detection are symbol heuristics. Stripped binaries with
+  no relevant symbols produce `canary: no` or `fortify: no`, which is not
+  proof that the protection was absent at build time. `fortify` only checks
+  for `_chk` symbol names, not whether the fortified code path is reachable.
+- `DT_RPATH` warnings and all other warnings come from headers alone; they
+  can be caused by unusual but legitimate linkers or packers.
 - Protection results are derived from ELF metadata, not from a running
   kernel. RELRO, PIE and NX behavior also depends on the loader and system
   configuration.
 - Warnings highlight unusual metadata. They are not proof of malicious code.
 - Output includes every named symbol and import; large binaries produce long
-  reports. Version 0.1.0 has no filtering options.
+  reports. There are no filtering options yet.
+- Reading a directory reads the first four bytes of every regular file to
+  detect ELF files, then reads matching files fully into memory without a
+  size limit. Non-ELF files in explicit arguments are reported as errors.
 
 ## Development
 
