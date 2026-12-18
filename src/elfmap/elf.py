@@ -19,6 +19,10 @@ PT_LOAD = 1
 PT_DYNAMIC = 2
 PT_INTERP = 3
 PT_GNU_STACK = 0x6474E551
+PT_GNU_PROPERTY = 0x6474E553
+GNU_PROPERTY_AARCH64_FEATURE_1_AND = 0xC0000000
+GNU_PROPERTY_X86_FEATURE_1_AND = 0xC0000002
+NT_GNU_PROPERTY_TYPE_0 = 5
 PT_GNU_RELRO = 0x6474E552
 
 PF_X = 0x1
@@ -152,6 +156,43 @@ class ELFImage:
     dynamic_imports: tuple[str, ...]
     dynamic: DynamicInfo
     parse_warnings: tuple[str, ...] = ()
+    gnu_properties: tuple[tuple[int, int], ...] = ()
+
+
+def parse_gnu_property_note(data: bytes, bits: int, endian: str) -> tuple[tuple[int, int], ...]:
+    """Parse a .note.gnu.property blob into (property_type, value) pairs."""
+
+    prefix = _prefix(endian)
+    word = 8 if bits == 64 else 4
+    properties: list[tuple[int, int]] = []
+    pos = 0
+    while pos + 12 <= len(data):
+        namesz, descsz, ntype = struct.unpack_from(prefix + "III", data, pos)
+        pos += 12
+        if namesz > len(data) - pos:
+            break
+        name = data[pos : pos + namesz].rstrip(b"\0")
+        pos += (namesz + 3) & ~3
+        if descsz > len(data) - pos:
+            break
+        desc = data[pos : pos + descsz]
+        pos += (descsz + 3) & ~3
+        if name != b"GNU" or ntype != NT_GNU_PROPERTY_TYPE_0:
+            continue
+        inner = 0
+        while inner + 8 <= len(desc):
+            ptype, datasz = struct.unpack_from(prefix + "II", desc, inner)
+            inner += 8
+            if datasz > len(desc) - inner:
+                break
+            pdata = desc[inner : inner + datasz]
+            inner += (datasz + word - 1) // word * word
+            if (
+                ptype in (GNU_PROPERTY_X86_FEATURE_1_AND, GNU_PROPERTY_AARCH64_FEATURE_1_AND)
+                and len(pdata) >= 4
+            ):
+                properties.append((ptype, struct.unpack_from(prefix + "I", pdata, 0)[0]))
+    return tuple(properties)
 
 
 def _prefix(endian: str) -> str:
@@ -639,6 +680,22 @@ def parse_elf(data: bytes) -> ELFImage:
     parse_warnings: list[str] = list(section_warnings)
     symbols = _parse_symbols(data, header, sections, parse_warnings)
     dynamic = _parse_dynamic(data, header, segments, sections, parse_warnings)
+    property_bytes: bytes | None = None
+    for segment in segments:
+        if segment.type == PT_GNU_PROPERTY:
+            property_bytes = data[segment.offset : segment.offset + segment.filesz]
+            break
+    if property_bytes is None:
+        prop_section = next((sec for sec in sections if sec.name == ".note.gnu.property"), None)
+        if prop_section is not None:
+            property_bytes = data[prop_section.offset : prop_section.offset + prop_section.size]
+    gnu_properties: tuple[tuple[int, int], ...] = ()
+    if property_bytes:
+        bits = 64 if header.elf_class == ELFCLASS64 else 32
+        try:
+            gnu_properties = parse_gnu_property_note(property_bytes, bits, header.endian)
+        except (struct.error, ValueError):
+            gnu_properties = ()
     imports = tuple(
         sorted({symbol.name for symbol in symbols if symbol.dynamic and symbol.shndx == SHN_UNDEF})
     )
@@ -651,4 +708,5 @@ def parse_elf(data: bytes) -> ELFImage:
         dynamic_imports=imports,
         dynamic=dynamic,
         parse_warnings=tuple(parse_warnings),
+        gnu_properties=gnu_properties,
     )

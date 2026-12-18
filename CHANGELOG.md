@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.3.0] - 2026-12-17
+
+### Added
+
+- Parses `.note.gnu.property` notes (or `PT_GNU_PROPERTY`) for x86/x86-64
+  IBT/SHSTK and AArch64 BTI/PAC, reported as `ibt` and `shstk`.
+- Exported `parse_gnu_property_note(data, bits, endian)` with safe handling of
+  truncated and malformed notes.
+- New regression tests for note parsing, big-endian input and analysis output.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added

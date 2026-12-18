@@ -30,6 +30,8 @@ class Protections:
     nx: str
     canary: bool
     fortify: bool = False
+    ibt: bool = False
+    shstk: bool = False
 
 
 @dataclass(frozen=True)
@@ -82,6 +84,12 @@ def analyze_elf(image: ELFImage) -> Analysis:
         symbol.name.endswith("_chk") and not symbol.name.startswith("__stack_chk")
         for symbol in image.symbols
     )
+
+    props = dict(image.gnu_properties)
+    x86 = image.header.machine in (3, 62)
+    feature_word = props.get(0xC0000002 if x86 else 0xC0000000, 0)
+    ibt = bool(feature_word & 0x1)
+    shstk = bool(feature_word & (0x2 if x86 else 0x2))
 
     load_ranges: list[tuple[int, int, int]] = []
     for segment in image.segments:
@@ -169,6 +177,8 @@ def analyze_elf(image: ELFImage) -> Analysis:
             nx=nx,
             canary=canary,
             fortify=fortify,
+            ibt=ibt,
+            shstk=shstk,
         ),
         warnings=tuple(warnings),
     )

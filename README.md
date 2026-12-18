@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.2.0_
+_Version: 0.3.0_
 
 `elfmap` reads an ELF binary and prints a static map: header, program segments,
 sections, symbols, dynamic imports, needed libraries, RELRO/PIE/NX/canary
@@ -140,6 +140,28 @@ elfmap ./bin-dir --json                # {"file_count": N, "warning_count": M, "
   invalid symbol/string table links, shared-object ET_DYN without a PIE
   marker.
 
+## CET property parsing (0.3.0)
+
+`elfmap` parses the `.note.gnu.property` note (or `PT_GNU_PROPERTY` segment) and
+reports Intel CET for x86/x86-64 (`ibt` and `shstk`) and the equivalent AArch64
+feature bits (`BTI` and `PAC`) in the `protections` object and text output:
+
+```console
+$ elfmap /bin/ls
+...
+protections:
+  relro: full
+  pie: yes (pie)
+  nx: yes
+  canary: yes
+  fortify: yes
+  ibt: yes
+  shstk: yes
+```
+
+`parse_gnu_property_note(data, bits, endian)` is exported from `elfmap.elf` for
+unit tests and tooling.
+
 ## Limits
 
 - `elfmap` is a static, read-only parser. It does not disassemble code, run
@@ -169,6 +191,10 @@ elfmap ./bin-dir --json                # {"file_count": N, "warning_count": M, "
 - Reading a directory reads the first four bytes of every regular file to
   detect ELF files, then reads matching files fully into memory without a
   size limit. Non-ELF files in explicit arguments are reported as errors.
+
+- - CET fields reflect only the GNU property note bits advertised by the file.
+  `elfmap` does not verify that the kernel or CPU enforces IBT/SHSTK, and files
+  without a property note report both as `false`.
 
 ## Development
 
